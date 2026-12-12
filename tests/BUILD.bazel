@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "e2e_test",
+    srcs = ["e2e_test.go"],
+    data = [
+        "//core/p2p:rex-p2p",
+        "//plugins/screen:rex-screen-hevc",
+    ],
+    local = True,
+    deps = [
+        "@com_github_quic_go_quic_go//:quic-go",
+    ],
+)

@@ -1,0 +1,21 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_test")
+
+go_binary(
+    name = "rex-p2p",
+    srcs = ["main.go"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_quic_go_quic_go//:quic-go",
+    ],
+)
+
+go_test(
+    name = "p2p_test",
+    srcs = [
+        "main.go",
+        "main_test.go",
+    ],
+    deps = [
+        "@com_github_quic_go_quic_go//:quic-go",
+    ],
+)

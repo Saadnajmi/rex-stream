@@ -1,0 +1,10 @@
+filegroup(
+    name = "all",
+    srcs = [
+        "//apps/RexScreen:RexScreen-app",
+        "//core/p2p:rex-p2p",
+        "//plugins/screen:rex-screen-hevc",
+        "//plugins/screen:rex-screen-kitty",
+    ],
+    visibility = ["//visibility:public"],
+)

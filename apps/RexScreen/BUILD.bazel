@@ -1,0 +1,59 @@
+APP_FRAMEWORKS = " ".join([
+    "-framework AppKit",
+    "-framework AVFoundation",
+    "-framework CoreGraphics",
+    "-framework CoreMedia",
+    "-framework CoreVideo",
+    "-framework Network",
+    "-framework SwiftUI",
+    "-framework VideoToolbox",
+])
+
+genrule(
+    name = "RexScreen-bin",
+    srcs = glob(["Sources/RexScreenApp/*.swift"]),
+    outs = ["RexScreen"],
+    cmd = "xcrun swiftc -O -parse-as-library -target arm64-apple-macosx14.0 " + APP_FRAMEWORKS + " $(SRCS) -o $@",
+    executable = True,
+    local = True,
+    visibility = ["//visibility:public"],
+)
+
+genrule(
+    name = "RexScreen-icon",
+    srcs = ["scripts/make_icon.swift"],
+    outs = ["AppIcon.icns"],
+    cmd = (
+        "ICONSET=AppIcon.iconset; " +
+        "rm -rf $$ICONSET && " +
+        "xcrun swift $(location scripts/make_icon.swift) $$ICONSET >/dev/null && " +
+        "iconutil -c icns $$ICONSET -o $@ && " +
+        "rm -rf $$ICONSET"
+    ),
+    local = True,
+    visibility = ["//visibility:public"],
+)
+
+genrule(
+    name = "RexScreen-app",
+    srcs = [
+        ":RexScreen-bin",
+        ":RexScreen-icon",
+        "Info.plist",
+        "//core/p2p:rex-p2p",
+        "//plugins/screen:rex-screen-hevc",
+    ],
+    outs = ["RexScreen.app.tar"],
+    cmd = (
+        "APP=RexScreen.app; " +
+        "rm -rf $$APP && mkdir -p $$APP/Contents/MacOS $$APP/Contents/Resources; " +
+        "cp $(location :RexScreen-bin) $$APP/Contents/MacOS/RexScreen; " +
+        "cp $(location Info.plist) $$APP/Contents/Info.plist; " +
+        "cp $(location :RexScreen-icon) $$APP/Contents/Resources/AppIcon.icns; " +
+        "cp $(location //core/p2p:rex-p2p) $$APP/Contents/Resources/rex-p2p; " +
+        "cp $(location //plugins/screen:rex-screen-hevc) $$APP/Contents/Resources/rex-screen-hevc; " +
+        "chmod +x $$APP/Contents/MacOS/RexScreen $$APP/Contents/Resources/rex-p2p $$APP/Contents/Resources/rex-screen-hevc; " +
+        "tar -cf $@ $$APP"
+    ),
+    visibility = ["//visibility:public"],
+)

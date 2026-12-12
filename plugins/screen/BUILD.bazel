@@ -1,0 +1,53 @@
+HEVC_FRAMEWORKS = " ".join([
+    "-framework ApplicationServices",
+    "-framework AppKit",
+    "-framework AVFoundation",
+    "-framework CoreGraphics",
+    "-framework CoreMedia",
+    "-framework CoreVideo",
+    "-framework ImageIO",
+    "-framework Network",
+    "-framework ScreenCaptureKit",
+    "-framework Security",
+    "-framework UniformTypeIdentifiers",
+    "-framework VideoToolbox",
+])
+
+KITTY_FRAMEWORKS = " ".join([
+    "-framework ApplicationServices",
+    "-framework AppKit",
+    "-framework CoreGraphics",
+    "-framework CoreMedia",
+    "-framework CoreVideo",
+    "-framework ImageIO",
+    "-framework ScreenCaptureKit",
+    "-framework UniformTypeIdentifiers",
+])
+
+genrule(
+    name = "rex-screen-hevc",
+    srcs = ["rex_screen_hevc.swift"],
+    outs = ["rex-screen-hevc"],
+    cmd = (
+        "xcrun swiftc -O -parse-as-library -target arm64-apple-macosx14.0 " + HEVC_FRAMEWORKS + " $< -o $@.arm64 && " +
+        "xcrun swiftc -O -parse-as-library -target x86_64-apple-macosx14.0 " + HEVC_FRAMEWORKS + " $< -o $@.x86_64 && " +
+        "xcrun lipo -create $@.arm64 $@.x86_64 -output $@ && " +
+        "rm -f $@.arm64 $@.x86_64"
+    ),
+    executable = True,
+    visibility = ["//visibility:public"],
+)
+
+genrule(
+    name = "rex-screen-kitty",
+    srcs = ["rex_screen_kitty.swift"],
+    outs = ["rex-screen-kitty"],
+    cmd = (
+        "xcrun swiftc -O -parse-as-library -target arm64-apple-macosx14.0 " + KITTY_FRAMEWORKS + " $< -o $@.arm64 && " +
+        "xcrun swiftc -O -parse-as-library -target x86_64-apple-macosx14.0 " + KITTY_FRAMEWORKS + " $< -o $@.x86_64 && " +
+        "xcrun lipo -create $@.arm64 $@.x86_64 -output $@ && " +
+        "rm -f $@.arm64 $@.x86_64"
+    ),
+    executable = True,
+    visibility = ["//visibility:public"],
+)
