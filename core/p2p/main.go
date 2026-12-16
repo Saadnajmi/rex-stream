@@ -517,6 +517,8 @@ func runScreen(args []string) {
 	appFilter := fs.String("app", "", "Optional single app window (App Teleport)")
 	nativeWin := fs.Bool("native-window", false, "Open separate native macOS window instead of in-pane Kitty")
 	noRelay := fs.Bool("no-relay", false, "QUIC only: fail if direct QUIC is blocked instead of falling back to rex forward")
+	noThunderbolt := fs.Bool("no-thunderbolt", false, "Skip Thunderbolt (bridge0) QUIC candidate")
+	noLAN := fs.Bool("no-lan", false, "Skip Wi-Fi/LAN (en0) QUIC candidate")
 	allowDevTunnelRelay := fs.Bool("allow-devtunnel-relay", false, "Allow falling back to rex forward over a Dev Tunnel (uses 5 GB/mo quota)")
 	maxRelayMB := fs.Float64("max-relay-mb", 0, "Optional relay MB cap")
 	tunnelOnly := fs.Bool("tunnel-only", false, "Expose local loopback TCP port and print TUNNEL_READY JSON (for RexScreen.app)")
@@ -702,6 +704,10 @@ func runScreen(args []string) {
 	var winKind string
 	var winMs float64
 	for _, c := range hs.Candidates {
+		if (*noThunderbolt && c.Kind == "thunderbolt") || (*noLAN && c.Kind == "lan") {
+			fmt.Printf("      [SKIP] %-11s %s (disabled in settings)\n", c.Kind, c.IP)
+			continue
+		}
 		addr := fmt.Sprintf("%s:%d", c.IP, hs.QUICPort)
 		raddr, err := net.ResolveUDPAddr("udp4", addr)
 		if err != nil {
