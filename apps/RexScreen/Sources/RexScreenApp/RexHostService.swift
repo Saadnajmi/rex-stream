@@ -27,19 +27,74 @@ struct TunnelReadyInfo: Codable {
     let relay: Bool
 }
 
+enum ConnectStage: Int, CaseIterable {
+    case syncing = 1
+    case handshaking = 2
+    case punching = 3
+    case streaming = 4
+
+    var title: String {
+        switch self {
+        case .syncing: return "Syncing"
+        case .handshaking: return "Handshaking"
+        case .punching: return "Connecting"
+        case .streaming: return "Starting"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .syncing: return "arrow.triangle.2.circlepath"
+        case .handshaking: return "key.fill"
+        case .punching: return "bolt.horizontal.fill"
+        case .streaming: return "display"
+        }
+    }
+}
+
+struct HostConnectionSettings: Codable, Equatable {
+    var allowThunderbolt = true
+    var allowLAN = true
+    var allowTailscaleRelay = false
+    var allowDevTunnelRelay = false
+    var appTeleport = ""
+}
+
 @MainActor
 final class RexHostService: ObservableObject {
     @Published var hosts: [RexHost] = []
     @Published var isLoadingHosts = false
-    @Published var statusMessage = "Select a Mac to connect"
+    @Published var connectStage: ConnectStage = .syncing
     @Published var logLines: [String] = []
     @Published var errorMessage: String? = nil
+    @Published var hostSettings: [String: HostConnectionSettings] = [:]
 
     @Published var activeHost: RexHost? = nil
     @Published var activeTunnel: TunnelReadyInfo? = nil
     @Published var isConnecting = false
 
     private var tunnelProc: Process? = nil
+    private static let settingsKey = "rex.stream.hostSettings.v1"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
+           let decoded = try? JSONDecoder().decode([String: HostConnectionSettings].self, from: data) {
+            self.hostSettings = decoded
+        }
+    }
+
+    func settings(for host: RexHost) -> HostConnectionSettings {
+        hostSettings[host.id] ?? HostConnectionSettings()
+    }
+
+    func updateSettings(for host: RexHost, _ update: (inout HostConnectionSettings) -> Void) {
+        var s = hostSettings[host.id] ?? HostConnectionSettings()
+        update(&s)
+        hostSettings[host.id] = s
+        if let data = try? JSONEncoder().encode(hostSettings) {
+            UserDefaults.standard.set(data, forKey: Self.settingsKey)
+        }
+    }
 
     static func findRexBinary() -> String {
         let candidates = [
@@ -105,26 +160,37 @@ final class RexHostService: ObservableObject {
         }
     }
 
-    func connect(to host: RexHost, appFilter: String = "", noRelay: Bool = false) {
+    func connect(to host: RexHost) {
         disconnect()
         guard let p2pBin = Self.findP2PBinary() else {
-            errorMessage = "rex-p2p binary not found. Run `bazel build //...` in ~/Developer/rex-stream."
+            errorMessage = "rex-p2p not found"
             return
         }
 
+        let cfg = settings(for: host)
         activeHost = host
         isConnecting = true
+        connectStage = .syncing
         errorMessage = nil
         logLines = []
-        statusMessage = "Handshaking with \(host.label) via Rex…"
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: p2pBin)
         var args = ["screen", "--tunnel-only"]
-        if !appFilter.trimmingCharacters(in: .whitespaces).isEmpty {
-            args += ["--app", appFilter.trimmingCharacters(in: .whitespaces)]
+        let app = cfg.appTeleport.trimmingCharacters(in: .whitespaces)
+        if !app.isEmpty {
+            args += ["--app", app]
         }
-        if noRelay {
+        if !cfg.allowThunderbolt { args.append("--no-thunderbolt") }
+        if !cfg.allowLAN { args.append("--no-lan") }
+        let isDT = host.transportBadge == "Dev Tunnel"
+        if isDT {
+            if cfg.allowDevTunnelRelay {
+                args.append("--allow-devtunnel-relay")
+            } else {
+                args.append("--no-relay")
+            }
+        } else if !cfg.allowTailscaleRelay {
             args.append("--no-relay")
         }
         args.append(host.label)
@@ -152,9 +218,9 @@ final class RexHostService: ObservableObject {
                     if let data = jsonStr.data(using: .utf8),
                        let info = try? JSONDecoder().decode(TunnelReadyInfo.self, from: data) {
                         Task { @MainActor [weak self] in
+                            self?.connectStage = .streaming
                             self?.isConnecting = false
                             self?.activeTunnel = info
-                            self?.statusMessage = info.transport
                         }
                     }
                 } else if !line.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -163,9 +229,10 @@ final class RexHostService: ObservableObject {
                         guard let self = self else { return }
                         self.logLines.append(trimmed)
                         if self.logLines.count > 12 { self.logLines.removeFirst() }
-                        if trimmed.contains("[1/4]") || trimmed.contains("[2/4]") || trimmed.contains("[3/4]") || trimmed.contains("[4/4]") {
-                            self.statusMessage = trimmed
-                        }
+                        if trimmed.contains("[1/4]") { self.connectStage = .syncing }
+                        else if trimmed.contains("[2/4]") { self.connectStage = .handshaking }
+                        else if trimmed.contains("[3/4]") { self.connectStage = .punching }
+                        else if trimmed.contains("[4/4]") { self.connectStage = .streaming }
                     }
                 }
             }
@@ -178,7 +245,7 @@ final class RexHostService: ObservableObject {
                 if self.tunnelProc === p {
                     self.isConnecting = false
                     if self.activeTunnel == nil && p.terminationStatus != 0 {
-                        self.errorMessage = "Connection to \(host.label) exited (status \(p.terminationStatus))."
+                        self.errorMessage = self.logLines.last ?? "Connection failed"
                     }
                     self.activeTunnel = nil
                     self.tunnelProc = nil
@@ -190,7 +257,7 @@ final class RexHostService: ObservableObject {
             try proc.run()
         } catch {
             isConnecting = false
-            errorMessage = "Failed to launch rex-p2p: \(error.localizedDescription)"
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -202,6 +269,5 @@ final class RexHostService: ObservableObject {
         activeTunnel = nil
         activeHost = nil
         isConnecting = false
-        statusMessage = "Disconnected"
     }
 }

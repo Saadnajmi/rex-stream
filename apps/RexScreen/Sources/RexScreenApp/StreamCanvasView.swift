@@ -57,14 +57,36 @@ final class HEVCCanvasNSView: NSView {
         wantsLayer = true
         layer = CALayer()
         layer?.backgroundColor = NSColor.black.cgColor
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.frame = bounds
-        displayLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        displayLayer.videoGravity = .resizeAspectFill
+        displayLayer.cornerRadius = 0
+        displayLayer.masksToBounds = true
         layer?.addSublayer(displayLayer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
     override var acceptsFirstResponder: Bool { true }
+
+    override func layout() {
+        super.layout()
+        updateDisplayLayerFrame()
+    }
+
+    private func updateDisplayLayerFrame() {
+        let bw = max(1, bounds.width)
+        let bh = max(1, bounds.height)
+        var vw = bw
+        var vh = vw / videoAspect
+        if vh > bh {
+            vh = bh
+            vw = vh * videoAspect
+        }
+        let vx = (bounds.width - vw) * 0.5
+        let vy = (bounds.height - vh) * 0.5
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = CGRect(x: vx, y: vy, width: vw, height: vh)
+        CATransaction.commit()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -120,7 +142,10 @@ final class HEVCCanvasNSView: NSView {
         case 0x01 where payload.count >= 8: // HELLO
             let w = payload.readBE(UInt32.self, at: 0)
             let h = payload.readBE(UInt32.self, at: 4)
-            if h > 0 { videoAspect = CGFloat(w) / CGFloat(h) }
+            if h > 0 {
+                videoAspect = CGFloat(w) / CGFloat(h)
+                updateDisplayLayerFrame()
+            }
         case 0x02 where payload.count >= 1: // HEVC_PARAMS
             let count = Int(payload[0])
             var sets: [Data] = []
@@ -199,13 +224,10 @@ final class HEVCCanvasNSView: NSView {
 
     private func normalizedPoint(_ event: NSEvent) -> (Float32, Float32)? {
         let p = convert(event.locationInWindow, from: nil)
-        let bw = bounds.width, bh = bounds.height
-        guard bw > 0, bh > 0 else { return nil }
-        var vw = bw, vh = vw / videoAspect
-        if vh > bh { vh = bh; vw = vh * videoAspect }
-        let vx = (bw - vw) * 0.5, vy = (bh - vh) * 0.5
-        let nx = (p.x - vx) / vw
-        let ny = 1.0 - (p.y - vy) / vh
+        let f = displayLayer.frame
+        guard f.width > 0, f.height > 0 else { return nil }
+        let nx = (p.x - f.minX) / f.width
+        let ny = 1.0 - (p.y - f.minY) / f.height
         guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }
         return (Float32(nx), Float32(ny))
     }
