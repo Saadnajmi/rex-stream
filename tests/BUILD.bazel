@@ -12,3 +12,12 @@ go_test(
         "@com_github_quic_go_quic_go//:quic-go",
     ],
 )
+
+genrule(
+    name = "ui-e2e-runner",
+    srcs = ["ui_e2e.swift"],
+    outs = ["ui-e2e-runner"],
+    cmd = "xcrun swiftc -O -parse-as-library -target arm64-apple-macosx14.0 -framework ApplicationServices -framework CoreGraphics $< -o $@",
+    executable = True,
+    visibility = ["//visibility:public"],
+)
