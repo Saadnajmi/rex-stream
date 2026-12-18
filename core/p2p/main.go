@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -45,8 +46,119 @@ type Handshake struct {
 	Height     int         `json:"height,omitempty"`
 	Control    bool        `json:"control,omitempty"`
 	CertSHA256 string      `json:"cert_sha256"`
+	Token      string      `json:"token"`
 	STUNAddr   string      `json:"stun_addr,omitempty"`
 	Candidates []Candidate `json:"candidates"`
+}
+
+const sessionTokenBytes = 32
+
+func newSessionToken() (string, error) {
+	buf := make([]byte, sessionTokenBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func decodeSessionToken(token string) ([]byte, error) {
+	raw, err := hex.DecodeString(strings.TrimSpace(token))
+	if err != nil || len(raw) != sessionTokenBytes {
+		return nil, errors.New("session token must be 64 hex characters")
+	}
+	return raw, nil
+}
+
+func writeStreamPreamble(w io.Writer, token string, cmd byte) error {
+	raw, err := decodeSessionToken(token)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(raw, cmd))
+	return err
+}
+
+var runPolicyCLI = func(args ...string) (string, string, int, error) {
+	bin, err := exec.LookPath("rex")
+	if err != nil {
+		return "", "", -1, err
+	}
+	cmd := exec.Command(bin, args...)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return stdout.String(), stderr.String(), -1, err
+		}
+		code = exitErr.ExitCode()
+	}
+	return stdout.String(), stderr.String(), code, nil
+}
+
+func checkRemoteAccessPolicy() error {
+	stdout, stderr, code, err := runPolicyCLI("server", "device-policy", "--json")
+	if code == -1 {
+		return fmt.Errorf("could not read this Mac's Rex device policy (fail closed): %v", err)
+	}
+	stderrLow := strings.TrimLeft(strings.ToLower(stderr), " \t\r\n")
+	if code == 2 && strings.TrimSpace(stdout) == "" &&
+		(strings.HasPrefix(stderrLow, `error: unknown command "device-policy"`) ||
+			(strings.HasPrefix(stderrLow, "error: unknown flag: --json") && strings.Contains(stderrLow, "usage:\n  rex server"))) {
+		return nil
+	}
+	if code != 0 {
+		return fmt.Errorf("Rex device policy could not be trusted (exit %d, fail closed): %s", code, strings.TrimSpace(stderr+stdout))
+	}
+	var data map[string]any
+	if err := json.Unmarshal([]byte(stdout), &data); err != nil || data == nil {
+		return errors.New("Rex device policy output is not a JSON object (fail closed)")
+	}
+	found := 0
+	check := func(obj map[string]any) error {
+		if v, ok := obj["allow_remote_access"]; ok {
+			found++
+			b, isBool := v.(bool)
+			if !isBool {
+				return errors.New("Rex device policy allow_remote_access is not boolean (fail closed)")
+			}
+			if !b {
+				return errors.New("remote access is disabled by this Mac's Rex device policy")
+			}
+		}
+		if raw, ok := obj["remote_access"]; ok {
+			found++
+			remote, isMap := raw.(map[string]any)
+			if !isMap {
+				return errors.New("Rex device policy remote_access is not an object (fail closed)")
+			}
+			b, isBool := remote["allowed"].(bool)
+			if !isBool {
+				return errors.New("Rex device policy remote_access.allowed is not boolean (fail closed)")
+			}
+			if !b {
+				return errors.New("remote access is disabled by this Mac's Rex device policy")
+			}
+		}
+		return nil
+	}
+	if err := check(data); err != nil {
+		return err
+	}
+	for _, k := range []string{"policy", "effective"} {
+		if sub, ok := data[k].(map[string]any); ok {
+			if err := check(sub); err != nil {
+				return err
+			}
+		}
+	}
+	if found == 0 {
+		return errors.New("Rex device policy output is missing allow_remote_access or remote_access.allowed (fail closed)")
+	}
+	return nil
 }
 
 func querySTUN(conn *net.UDPConn, server string) string {
@@ -201,7 +313,12 @@ func startQUICListener(port int) (*quic.Listener, *quic.Transport, *net.UDPConn,
 	return ln, tr, udpConn, actualPort, pin, nil
 }
 
-func serveQUIC(ln *quic.Listener, targetTCP string) {
+func serveQUIC(ln *quic.Listener, targetTCP, token string, allowBench bool) {
+	want, err := decodeSessionToken(token)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to serve QUIC without a valid session token: %v\n", err)
+		return
+	}
 	for {
 		conn, err := ln.Accept(context.Background())
 		if err != nil {
@@ -216,14 +333,23 @@ func serveQUIC(ln *quic.Listener, targetTCP string) {
 				}
 				go func(s quic.Stream) {
 					defer s.Close()
-					var cmd [1]byte
-					if _, err := io.ReadFull(s, cmd[:]); err != nil {
+					_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
+					preamble := make([]byte, sessionTokenBytes+1)
+					if _, err := io.ReadFull(s, preamble); err != nil {
 						return
 					}
-					switch cmd[0] {
+					if subtle.ConstantTimeCompare(preamble[:sessionTokenBytes], want) != 1 {
+						_ = c.CloseWithError(0x1, "unauthorized")
+						return
+					}
+					_ = s.SetReadDeadline(time.Time{})
+					switch preamble[sessionTokenBytes] {
 					case 'P':
 						s.Write([]byte("OK"))
 					case 'B':
+						if !allowBench {
+							return
+						}
 						buf := make([]byte, 256*1024)
 						for i := 0; i < 128; i++ {
 							if _, err := s.Write(buf); err != nil {
@@ -312,6 +438,11 @@ func runServeScreen(args []string) {
 	appFilter := fs.String("app", "", "Optional single app window filter")
 	fs.Parse(args)
 
+	if err := checkRemoteAccessPolicy(); err != nil {
+		fmt.Printf("HOST_ERROR:%s\n", err.Error())
+		os.Exit(2)
+	}
+
 	// Clean up any stale ScreenCaptureKit host so we never hit macOS's concurrent SCStream limit
 	_ = exec.Command("pkill", "-f", *hevcBin+" host").Run()
 	time.Sleep(150 * time.Millisecond)
@@ -382,6 +513,12 @@ func runServeScreen(args []string) {
 	defer tr.Close()
 	defer udpConn.Close()
 
+	token, err := newSessionToken()
+	if err != nil {
+		fmt.Printf("HOST_ERROR:session token: %v\n", err)
+		os.Exit(1)
+	}
+
 	hs := Handshake{
 		QUICPort:   qPort,
 		TCPPort:    hevcHS.Port,
@@ -389,6 +526,7 @@ func runServeScreen(args []string) {
 		Height:     hevcHS.Height,
 		Control:    hevcHS.Control,
 		CertSHA256: pin,
+		Token:      token,
 		Candidates: discoverCandidates(),
 	}
 	b, _ := json.Marshal(hs)
@@ -416,7 +554,7 @@ func runServeScreen(args []string) {
 		}
 	}()
 
-	serveQUIC(ln, fmt.Sprintf("127.0.0.1:%d", hevcHS.Port))
+	serveQUIC(ln, fmt.Sprintf("127.0.0.1:%d", hevcHS.Port), token, false)
 }
 
 // MARK: - Subcommand: screen (runs on local Mac: Rex handshake -> Direct QUIC -> rex-screen-hevc viewer)
@@ -530,6 +668,11 @@ func runScreen(args []string) {
 	}
 	host := fs.Arg(0)
 
+	if err := checkRemoteAccessPolicy(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
+
 	selfBin, _ := os.Executable()
 	hevcBin := findSiblingBin("rex-screen-hevc")
 	if _, err := os.Stat(hevcBin); err != nil {
@@ -613,6 +756,10 @@ func runScreen(args []string) {
 	}
 	if !gotHS {
 		fmt.Fprintln(os.Stderr, "timed out waiting for HANDSHAKE_JSON")
+		os.Exit(1)
+	}
+	if _, err := decodeSessionToken(hs.Token); err != nil {
+		fmt.Fprintf(os.Stderr, "remote handshake has no valid session token (%v); update rex-p2p on '%s'\n", err, host)
 		os.Exit(1)
 	}
 	fmt.Printf("      Handshake: %dx%d quic=:%d control=%v pin=%s...\n", hs.Width, hs.Height, hs.QUICPort, hs.Control, hs.CertSHA256[:12])
@@ -767,7 +914,9 @@ func runScreen(args []string) {
 						return
 					}
 					defer st.Close()
-					st.Write([]byte{'T'})
+					if err := writeStreamPreamble(st, hs.Token, 'T'); err != nil {
+						return
+					}
 					done := make(chan struct{}, 2)
 					go func() { io.Copy(st, local); done <- struct{}{} }()
 					go func() { io.Copy(local, st); done <- struct{}{} }()
@@ -846,6 +995,16 @@ func runServer(args []string) {
 	targetTCP := fs.String("target", "", "Optional local TCP target")
 	fs.Parse(args)
 
+	if err := checkRemoteAccessPolicy(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
+	token, err := newSessionToken()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "session token err: %v\n", err)
+		os.Exit(1)
+	}
+
 	ln, tr, udpConn, actualPort, pin, err := startQUICListener(*port)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "quic listen err: %v\n", err)
@@ -855,20 +1014,21 @@ func runServer(args []string) {
 	defer tr.Close()
 	defer udpConn.Close()
 
-	hs := Handshake{QUICPort: actualPort, CertSHA256: pin, Candidates: discoverCandidates()}
+	hs := Handshake{QUICPort: actualPort, CertSHA256: pin, Token: token, Candidates: discoverCandidates()}
 	b, _ := json.Marshal(hs)
 	fmt.Printf("HANDSHAKE_JSON:%s\n", string(b))
-	serveQUIC(ln, *targetTCP)
+	serveQUIC(ln, *targetTCP, token, true)
 }
 
 func runBench(args []string) {
 	fs := flag.NewFlagSet("bench", flag.ExitOnError)
 	pin := fs.String("pin", "", "Expected server cert SHA-256 hex")
+	token := fs.String("token", "", "Session token from the server's handshake")
 	localIP := fs.String("local-ip", "", "Optional local IP to bind")
 	timeout := fs.Duration("timeout", 3*time.Second, "Connect timeout")
 	fs.Parse(args)
-	if fs.NArg() < 1 || *pin == "" {
-		fmt.Fprintln(os.Stderr, "usage: rex-p2p bench --pin <sha256> [--local-ip IP] <host:port>")
+	if fs.NArg() < 1 || *pin == "" || *token == "" {
+		fmt.Fprintln(os.Stderr, "usage: rex-p2p bench --pin <sha256> --token <hex> [--local-ip IP] <host:port>")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -883,17 +1043,34 @@ func runBench(args []string) {
 	defer conn.CloseWithError(0, "done")
 	connectMs := float64(time.Since(t0).Microseconds()) / 1000.0
 
-	st, _ := conn.OpenStreamSync(ctx)
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
+		os.Exit(1)
+	}
 	tp := time.Now()
-	st.Write([]byte{'P'})
+	if err := writeStreamPreamble(st, *token, 'P'); err != nil {
+		fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
+		os.Exit(1)
+	}
 	var resp [2]byte
-	io.ReadFull(st, resp[:])
+	if _, err := io.ReadFull(st, resp[:]); err != nil || string(resp[:]) != "OK" {
+		fmt.Fprintf(os.Stderr, "ERR: server rejected ping (bad token?): %v\n", err)
+		os.Exit(1)
+	}
 	rttMs := float64(time.Since(tp).Microseconds()) / 1000.0
 	st.Close()
 
-	st2, _ := conn.OpenStreamSync(context.Background())
+	st2, err := conn.OpenStreamSync(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
+		os.Exit(1)
+	}
 	tb := time.Now()
-	st2.Write([]byte{'B'})
+	if err := writeStreamPreamble(st2, *token, 'B'); err != nil {
+		fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
+		os.Exit(1)
+	}
 	n, _ := io.Copy(io.Discard, st2)
 	dt := time.Since(tb).Seconds()
 	mbps := (float64(n) * 8.0 / 1e6) / dt
@@ -922,6 +1099,16 @@ func runPunchHost(args []string) {
 	}
 	defer udpConn.Close()
 
+	if err := checkRemoteAccessPolicy(); err != nil {
+		fmt.Printf("HOST_ERROR:%s\n", err.Error())
+		os.Exit(2)
+	}
+	token, err := newSessionToken()
+	if err != nil {
+		fmt.Printf("HOST_ERROR:session token: %v\n", err)
+		os.Exit(1)
+	}
+
 	stunAddr := querySTUN(udpConn, "stun.cloudflare.com:3478")
 	cert, pin, err := generateEphemeralCert()
 	if err != nil {
@@ -932,6 +1119,7 @@ func runPunchHost(args []string) {
 	hs := Handshake{
 		QUICPort:   actualPort,
 		CertSHA256: pin,
+		Token:      token,
 		STUNAddr:   stunAddr,
 		Candidates: discoverCandidates(),
 	}
@@ -951,7 +1139,7 @@ func runPunchHost(args []string) {
 		os.Exit(1)
 	}
 	defer ln.Close()
-	go serveQUIC(ln, "")
+	go serveQUIC(ln, "", token, true)
 
 	// Read PEER_JSON:<json array of ip:port strings> on stdin and immediately blast outbound UDP punches!
 	sc := bufio.NewScanner(os.Stdin)
@@ -978,6 +1166,10 @@ func runPunchTest(args []string) {
 		os.Exit(1)
 	}
 	host := fs.Arg(0)
+	if err := checkRemoteAccessPolicy(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
 	selfBin, _ := os.Executable()
 	sessArgs := pickRemoteSession(host, *sess)
 
@@ -1117,17 +1309,25 @@ func runPunchTest(args []string) {
 			continue
 		}
 		ms := float64(time.Since(t0).Microseconds()) / 1000.0
-		st, _ := conn.OpenStreamSync(context.Background())
+		st, err := conn.OpenStreamSync(context.Background())
+		if err != nil {
+			conn.CloseWithError(0, "done")
+			continue
+		}
 		tp := time.Now()
-		st.Write([]byte{'P'})
+		_ = writeStreamPreamble(st, hs.Token, 'P')
 		var resp [2]byte
 		io.ReadFull(st, resp[:])
 		rtt := float64(time.Since(tp).Microseconds()) / 1000.0
 		st.Close()
 
-		st2, _ := conn.OpenStreamSync(context.Background())
+		st2, err := conn.OpenStreamSync(context.Background())
+		if err != nil {
+			conn.CloseWithError(0, "done")
+			continue
+		}
 		tb := time.Now()
-		st2.Write([]byte{'B'})
+		_ = writeStreamPreamble(st2, hs.Token, 'B')
 		n, _ := io.Copy(io.Discard, st2)
 		mbps := (float64(n) * 8.0 / 1e6) / time.Since(tb).Seconds()
 		conn.CloseWithError(0, "done")

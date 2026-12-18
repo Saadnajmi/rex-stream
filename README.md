@@ -13,7 +13,7 @@ Instead of pushing video through a cloud relay or VNC daemon, `rex-stream` split
 
 ```text
   Control plane (Rex / Dev Tunnels / Tailscale / SSH)
-    └─ ~500-byte JSON handshake: ephemeral ECDSA cert SHA-256 pin + candidate IPs
+    └─ ~500-byte JSON handshake: ephemeral ECDSA cert SHA-256 pin + one-time session token + candidate IPs
 
   Data plane (auto-selected in priority order)
     ├─ Tier 1: Direct Thunderbolt (bridge0)  — Go QUIC (TLS 1.3, cert-pinned), ~0 bytes on relay
@@ -95,10 +95,16 @@ To uninstall:
 
 # Standalone Go QUIC throughput benchmark (loopback or direct P2P)
 ./bazel-bin/core/p2p/rex-p2p_/rex-p2p server --port 0
-./bazel-bin/core/p2p/rex-p2p_/rex-p2p bench --pin <cert_sha256> <host:port>
+./bazel-bin/core/p2p/rex-p2p_/rex-p2p bench --pin <cert_sha256> --token <token> <host:port>
 ```
 
 ---
+
+## Security
+
+- **Both sides authenticate the direct QUIC connection.** The viewer pins the host's ephemeral certificate, and the host requires a one-time 32-byte session token at the start of every stream. Both travel only in the handshake over your authenticated Rex connection, so a device that can reach the UDP port (same Wi-Fi, Thunderbolt link, or tailnet) still can't view the screen or send input.
+- **Rex device policy is honored.** `rex-p2p` runs `rex server device-policy --json` on both Macs and refuses to stream when `allow_remote_access` / `remote_access.allowed` is `false`, or when the policy can't be trusted.
+- **Single-user Macs only (for now).** The host's video encoder and the viewer's local endpoint listen on `127.0.0.1`, so other local processes on either Mac could connect while a session is running.
 
 ## macOS Permissions & Firewall Notes
 
