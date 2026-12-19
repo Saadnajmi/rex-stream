@@ -25,6 +25,7 @@ struct TunnelReadyInfo: Codable {
     let height: Int
     let control: Bool
     let relay: Bool
+    let token: String?
 }
 
 enum ConnectStage: Int, CaseIterable {

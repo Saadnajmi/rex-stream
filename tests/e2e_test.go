@@ -63,6 +63,17 @@ func writePreamble(t *testing.T, w io.Writer, token string, cmd byte) {
 
 const allowPolicy = `{"remote_access":{"allowed":true}}`
 
+func writeLoopbackToken(t *testing.T, w io.Writer, token string) {
+	t.Helper()
+	raw, err := hex.DecodeString(token)
+	if err != nil || len(raw) != 32 {
+		t.Fatalf("handshake token is not 32 hex bytes: %q", token)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatalf("write loopback session token failed: %v", err)
+	}
+}
+
 func waitHandshake(t *testing.T, r io.Reader, timeout time.Duration) (map[string]any, []string) {
 	t.Helper()
 	type res struct {
@@ -260,6 +271,7 @@ func TestServeScreenEndToEndOverQUIC(t *testing.T) {
 	}
 	defer st.Close()
 	writePreamble(t, st, token, 'T')
+	writeLoopbackToken(t, st, token)
 	_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 
 	summary := readHEVCOverReader(st, 2)
@@ -341,6 +353,7 @@ func TestAppTeleportOverQUIC(t *testing.T) {
 	}
 	defer st.Close()
 	writePreamble(t, st, token, 'T')
+	writeLoopbackToken(t, st, token)
 	_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 
 	summary := readHEVCOverReader(st, 2)
@@ -375,5 +388,33 @@ func TestServeScreenRefusesWhenDevicePolicyDisablesRemoteAccess(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "HOST_ERROR:") || strings.Contains(string(out), "HANDSHAKE_JSON:") {
 		t.Fatalf("expected HOST_ERROR without a handshake, got: %s", out)
+	}
+}
+
+func TestServeScreenVideoHostRequiresLoopbackToken(t *testing.T) {
+	p2p := runfilePath(t, "core/p2p/rex-p2p_/rex-p2p")
+	hevc := runfilePath(t, "plugins/screen/rex-screen-hevc")
+	cmd := exec.Command(p2p, "serve-screen", "--hevc-bin", hevc, "--fps", "30", "--bitrate", "15")
+	cmd.Env = fakeRexEnv(t, allowPolicy)
+	out, _ := cmd.StdoutPipe()
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+	hs, lines := waitHandshake(t, out, 6*time.Second)
+	if hs == nil {
+		t.Fatalf("serve-screen failed to emit handshake: %v", lines)
+	}
+	tcp := net.JoinHostPort("127.0.0.1", jsonInt(int(hs["tcp_port"].(float64))))
+	conn, err := net.DialTimeout("tcp", tcp, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial video host: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(7 * time.Second))
+	if n, err := conn.Read(make([]byte, 5)); err == nil && n > 0 {
+		t.Fatalf("video host sent %d bytes to a local client without the session token", n)
 	}
 }
