@@ -40,6 +40,29 @@ func runfilePath(t *testing.T, rel string) string {
 	return ""
 }
 
+func fakeRexEnv(t *testing.T, policyJSON string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1 $2\" = \"server device-policy\" ]; then printf '%s\\n' '" + policyJSON + "'; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return append(os.Environ(), "PATH="+dir+":/usr/bin:/bin")
+}
+
+func writePreamble(t *testing.T, w io.Writer, token string, cmd byte) {
+	t.Helper()
+	raw, err := hex.DecodeString(token)
+	if err != nil || len(raw) != 32 {
+		t.Fatalf("handshake token is not 32 hex bytes: %q", token)
+	}
+	if _, err := w.Write(append(raw, cmd)); err != nil {
+		t.Fatalf("write stream preamble failed: %v", err)
+	}
+}
+
+const allowPolicy = `{"remote_access":{"allowed":true}}`
+
 func waitHandshake(t *testing.T, r io.Reader, timeout time.Duration) (map[string]any, []string) {
 	t.Helper()
 	type res struct {
@@ -110,12 +133,12 @@ func dialCertPinnedQUIC(ctx context.Context, addr, expectedPin string) (quic.Con
 }
 
 type hevcStreamSummary struct {
-	width          uint32
-	height         uint32
-	paramSetCount  int
-	keyframes      int
-	frames         int
-	maxFrameBytes  int
+	width         uint32
+	height        uint32
+	paramSetCount int
+	keyframes     int
+	frames        int
+	maxFrameBytes int
 }
 
 func readHEVCOverReader(r io.Reader, minFrames int) hevcStreamSummary {
@@ -165,6 +188,7 @@ func jsonInt(v int) string {
 func TestQUICCertPinningEnforcesIdentity(t *testing.T) {
 	p2p := runfilePath(t, "core/p2p/rex-p2p_/rex-p2p")
 	cmd := exec.Command(p2p, "server", "--port", "0")
+	cmd.Env = fakeRexEnv(t, allowPolicy)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -181,15 +205,21 @@ func TestQUICCertPinningEnforcesIdentity(t *testing.T) {
 	}
 	addr := net.JoinHostPort("127.0.0.1", jsonInt(int(hs["quic_port"].(float64))))
 	pin := hs["cert_sha256"].(string)
+	token, _ := hs["token"].(string)
 
-	// Happy path: matching ephemeral SHA-256 cert pin succeeds
-	if out, err := exec.Command(p2p, "bench", "--pin", pin, addr).CombinedOutput(); err != nil {
+	// Happy path: matching ephemeral SHA-256 cert pin and session token succeed
+	if out, err := exec.Command(p2p, "bench", "--pin", pin, "--token", token, addr).CombinedOutput(); err != nil {
 		t.Fatalf("valid QUIC cert pin rejected: err=%v out=%s", err, string(out))
 	}
 
 	// Negative path: mismatched pin must fail to connect
-	if _, err := exec.Command(p2p, "bench", "--pin", strings.Repeat("00", 32), addr).CombinedOutput(); err == nil {
+	if _, err := exec.Command(p2p, "bench", "--pin", strings.Repeat("00", 32), "--token", token, addr).CombinedOutput(); err == nil {
 		t.Fatalf("expected QUIC handshake to reject mismatched cert pin, but it succeeded")
+	}
+
+	// Negative path: a client with the right pin but the wrong session token must be refused
+	if _, err := exec.Command(p2p, "bench", "--pin", pin, "--token", strings.Repeat("ab", 32), addr).CombinedOutput(); err == nil {
+		t.Fatalf("expected QUIC server to reject a client without the session token, but it succeeded")
 	}
 }
 
@@ -199,6 +229,7 @@ func TestServeScreenEndToEndOverQUIC(t *testing.T) {
 
 	// Exercises the exact remote command RexScreen.app runs: serve-screen -> HEVC -> QUIC 'T' stream
 	cmd := exec.Command(p2p, "serve-screen", "--hevc-bin", hevc, "--fps", "30", "--bitrate", "15")
+	cmd.Env = fakeRexEnv(t, allowPolicy)
 	out, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
@@ -212,6 +243,7 @@ func TestServeScreenEndToEndOverQUIC(t *testing.T) {
 	}
 	addr := net.JoinHostPort("127.0.0.1", jsonInt(int(hs["quic_port"].(float64))))
 	pin := hs["cert_sha256"].(string)
+	token, _ := hs["token"].(string)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -227,9 +259,7 @@ func TestServeScreenEndToEndOverQUIC(t *testing.T) {
 		t.Fatalf("open QUIC stream failed: %v", err)
 	}
 	defer st.Close()
-	if _, err := st.Write([]byte{'T'}); err != nil {
-		t.Fatalf("write tunnel marker failed: %v", err)
-	}
+	writePreamble(t, st, token, 'T')
 	_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 
 	summary := readHEVCOverReader(st, 2)
@@ -280,6 +310,7 @@ func TestAppTeleportOverQUIC(t *testing.T) {
 	}
 
 	cmd := exec.Command(p2p, "serve-screen", "--hevc-bin", hevc, "--app", target, "--fps", "30")
+	cmd.Env = fakeRexEnv(t, allowPolicy)
 	out, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
@@ -293,6 +324,7 @@ func TestAppTeleportOverQUIC(t *testing.T) {
 	}
 	addr := net.JoinHostPort("127.0.0.1", jsonInt(int(hs["quic_port"].(float64))))
 	pin := hs["cert_sha256"].(string)
+	token, _ := hs["token"].(string)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -308,7 +340,7 @@ func TestAppTeleportOverQUIC(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	_, _ = st.Write([]byte{'T'})
+	writePreamble(t, st, token, 'T')
 	_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
 
 	summary := readHEVCOverReader(st, 2)
@@ -329,5 +361,19 @@ func TestAppTeleportMissingAppFailsFast(t *testing.T) {
 	}
 	if strings.TrimSpace(string(out)) == "" {
 		t.Fatalf("expected diagnostic error output when app is not found")
+	}
+}
+
+func TestServeScreenRefusesWhenDevicePolicyDisablesRemoteAccess(t *testing.T) {
+	p2p := runfilePath(t, "core/p2p/rex-p2p_/rex-p2p")
+	hevc := runfilePath(t, "plugins/screen/rex-screen-hevc")
+	cmd := exec.Command(p2p, "serve-screen", "--hevc-bin", hevc)
+	cmd.Env = fakeRexEnv(t, `{"remote_access":{"allowed":false}}`)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("serve-screen must refuse when remote access is disabled, got: %s", out)
+	}
+	if !strings.Contains(string(out), "HOST_ERROR:") || strings.Contains(string(out), "HANDSHAKE_JSON:") {
+		t.Fatalf("expected HOST_ERROR without a handshake, got: %s", out)
 	}
 }
