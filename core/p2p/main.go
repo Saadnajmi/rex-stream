@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -76,6 +77,27 @@ func writeStreamPreamble(w io.Writer, token string, cmd byte) error {
 	}
 	_, err = w.Write(append(raw, cmd))
 	return err
+}
+
+func passSessionToken(cmd *exec.Cmd, token string) (func() error, error) {
+	if _, err := decodeSessionToken(token); err != nil {
+		return nil, err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.ExtraFiles = append(cmd.ExtraFiles, r)
+	cmd.Args = append(cmd.Args, "--auth-fd", strconv.Itoa(2+len(cmd.ExtraFiles)))
+	return func() error {
+		_ = r.Close()
+		_, werr := io.WriteString(w, token+"\n")
+		cerr := w.Close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}, nil
 }
 
 var runPolicyCLI = func(args ...string) (string, string, int, error) {
@@ -457,7 +479,17 @@ func runServeScreen(args []string) {
 	if *appFilter != "" {
 		hevcArgs = append(hevcArgs, "--app", *appFilter)
 	}
+	token, err := newSessionToken()
+	if err != nil {
+		fmt.Printf("HOST_ERROR:session token: %v\n", err)
+		os.Exit(1)
+	}
 	cmd := exec.Command(*hevcBin, hevcArgs...)
+	sendToken, err := passSessionToken(cmd, token)
+	if err != nil {
+		fmt.Printf("HOST_ERROR:session token: %v\n", err)
+		os.Exit(1)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pipe err: %v\n", err)
@@ -466,6 +498,10 @@ func runServeScreen(args []string) {
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "start hevc host err: %v\n", err)
+		os.Exit(1)
+	}
+	if err := sendToken(); err != nil {
+		fmt.Printf("HOST_ERROR:passing the session token to the video host: %v\n", err)
 		os.Exit(1)
 	}
 	defer func() {
@@ -512,12 +548,6 @@ func runServeScreen(args []string) {
 	defer ln.Close()
 	defer tr.Close()
 	defer udpConn.Close()
-
-	token, err := newSessionToken()
-	if err != nil {
-		fmt.Printf("HOST_ERROR:session token: %v\n", err)
-		os.Exit(1)
-	}
 
 	hs := Handshake{
 		QUICPort:   qPort,
@@ -965,6 +995,7 @@ func runScreen(args []string) {
 			"height":     hs.Height,
 			"control":    hs.Control,
 			"relay":      usedRelay,
+			"token":      hs.Token,
 		})
 		fmt.Printf("TUNNEL_READY:%s\n", string(readyPayload))
 		sigCh := make(chan os.Signal, 1)
@@ -986,7 +1017,20 @@ func runScreen(args []string) {
 	vCmd.Stdin = os.Stdin
 	vCmd.Stdout = os.Stdout
 	vCmd.Stderr = os.Stderr
-	_ = vCmd.Run()
+	sendToken, err := passSessionToken(vCmd, hs.Token)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "session token: %v\n", err)
+		os.Exit(1)
+	}
+	if err := vCmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "start viewer: %v\n", err)
+		os.Exit(1)
+	}
+	if err := sendToken(); err != nil {
+		fmt.Fprintf(os.Stderr, "passing the session token to the viewer: %v\n", err)
+		_ = vCmd.Process.Kill()
+	}
+	_ = vCmd.Wait()
 }
 
 func runServer(args []string) {

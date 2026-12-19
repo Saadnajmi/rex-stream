@@ -336,7 +336,7 @@ struct ContentView: View {
             ZStack {
                 if let tunnel = service.activeTunnel {
                     Color.black
-                    StreamCanvasView(localPort: tunnel.local_port, stats: $stats)
+                    StreamCanvasView(localPort: tunnel.local_port, token: tunnel.token, stats: $stats)
                 } else {
                     Color(nsColor: .windowBackgroundColor)
 

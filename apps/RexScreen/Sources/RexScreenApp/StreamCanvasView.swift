@@ -94,10 +94,11 @@ final class HEVCCanvasNSView: NSView {
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil))
     }
 
-    func connectToPort(_ port: Int) {
+    func connectToPort(_ port: Int, token: String?) {
         guard port > 0, port != connectedPort else { return }
         disconnect()
         connectedPort = port
+        let authToken = token.flatMap(sessionTokenBytes)
         frames = 0; bytes = 0; totalBytes = 0; lastStat = Date()
 
         let tcpOpts = NWProtocolTCP.Options()
@@ -107,6 +108,9 @@ final class HEVCCanvasNSView: NSView {
         self.conn = c
         c.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
+                if let authToken {
+                    c.send(content: authToken, completion: .idempotent)
+                }
                 self?.readNextPacket()
             }
         }
@@ -287,8 +291,31 @@ final class HEVCCanvasNSView: NSView {
     }
 }
 
+func sessionTokenBytes(_ hex: String) -> Data? {
+    let chars = Array(hex.utf8)
+    guard chars.count == 64 else { return nil }
+    var out = Data(capacity: 32)
+    var i = 0
+    while i < chars.count {
+        guard let hi = hexValue(chars[i]), let lo = hexValue(chars[i + 1]) else { return nil }
+        out.append(hi << 4 | lo)
+        i += 2
+    }
+    return out
+}
+
+private func hexValue(_ c: UInt8) -> UInt8? {
+    switch c {
+    case 48...57: return c - 48
+    case 97...102: return c - 87
+    case 65...70: return c - 55
+    default: return nil
+    }
+}
+
 struct StreamCanvasView: NSViewRepresentable {
     let localPort: Int
+    let token: String?
     @Binding var stats: StreamStats
 
     func makeNSView(context: Context) -> HEVCCanvasNSView {
@@ -296,12 +323,12 @@ struct StreamCanvasView: NSViewRepresentable {
         v.onStats = { newStats in
             DispatchQueue.main.async { self.stats = newStats }
         }
-        v.connectToPort(localPort)
+        v.connectToPort(localPort, token: token)
         return v
     }
 
     func updateNSView(_ nsView: HEVCCanvasNSView, context: Context) {
-        nsView.connectToPort(localPort)
+        nsView.connectToPort(localPort, token: token)
     }
 
     static func dismantleNSView(_ nsView: HEVCCanvasNSView, coordinator: ()) {

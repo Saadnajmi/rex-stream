@@ -104,7 +104,7 @@ To uninstall:
 
 - **Both sides authenticate the direct QUIC connection.** The viewer pins the host's ephemeral certificate, and the host requires a one-time 32-byte session token at the start of every stream. Both travel only in the handshake over your authenticated Rex connection, so a device that can reach the UDP port (same Wi-Fi, Thunderbolt link, or tailnet) still can't view the screen or send input.
 - **Rex device policy is honored.** `rex-p2p` runs `rex server device-policy --json` on both Macs and refuses to stream when `allow_remote_access` / `remote_access.allowed` is `false`, or when the policy can't be trusted.
-- **Single-user Macs only (for now).** The host's video encoder and the viewer's local endpoint listen on `127.0.0.1`, so other local processes on either Mac could connect while a session is running.
+- **Local ports need the token too.** The host's video encoder listens on `127.0.0.1` and requires the same session token as the first 32 bytes of every connection before it sends video or accepts input. The viewer's local endpoint forwards to it unchanged, so a local process without the token gets nothing on either Mac. `rex-p2p` hands the token to `rex-screen-hevc` on file descriptor 3 (`--auth-fd 3`), never in arguments or the environment, and RexScreen.app reads it from `TUNNEL_READY`.
 
 ## macOS Permissions & Firewall Notes
 

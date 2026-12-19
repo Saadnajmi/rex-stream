@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
@@ -144,5 +146,34 @@ func TestRemoteAccessPolicy(t *testing.T) {
 				t.Fatalf("allowed=%v, err=%v", tc.allowed, err)
 			}
 		})
+	}
+}
+
+func TestPassSessionTokenUsesExtraFile(t *testing.T) {
+	token, _ := newSessionToken()
+	cmd := exec.Command("/bin/sh", "-c", `printf '%s|' "$@"; cat <&3`, "sh")
+	send, err := passSessionToken(cmd, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "--auth-fd|3|"+token+"\n" {
+		t.Fatalf("child saw %q", got)
+	}
+	if strings.Contains(strings.Join(cmd.Args[:len(cmd.Args)-2], " "), token) {
+		t.Fatal("the token must not appear in the child's arguments")
+	}
+	if _, err := passSessionToken(exec.Command("true"), "nothex"); err == nil {
+		t.Fatal("an invalid token must be rejected")
 	}
 }

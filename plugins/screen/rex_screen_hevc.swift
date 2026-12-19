@@ -67,6 +67,56 @@ func randomHexToken(bytes: Int = 32) -> String {
     return buf.map { String(format: "%02x", $0) }.joined()
 }
 
+func hexData(_ hex: String) -> Data? {
+    let chars = Array(hex.utf8)
+    guard chars.count % 2 == 0 else { return nil }
+    var out = Data(capacity: chars.count / 2)
+    var i = 0
+    while i < chars.count {
+        guard let hi = hexNibble(chars[i]), let lo = hexNibble(chars[i + 1]) else { return nil }
+        out.append(hi << 4 | lo)
+        i += 2
+    }
+    return out
+}
+
+private func hexNibble(_ c: UInt8) -> UInt8? {
+    switch c {
+    case 48...57: return c - 48
+    case 97...102: return c - 87
+    case 65...70: return c - 55
+    default: return nil
+    }
+}
+
+func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+    guard a.count == b.count else { return false }
+    var diff: UInt8 = 0
+    for (x, y) in zip(a, b) { diff |= x ^ y }
+    return diff == 0
+}
+
+func readSessionToken(fd: Int32) -> Data? {
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    let raw = handle.readDataToEndOfFile()
+    guard let text = String(data: raw, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          let token = hexData(text), token.count == 32 else { return nil }
+    return token
+}
+
+func sessionTokenArg(_ args: [String], _ i: inout Int) -> Data? {
+    i += 1
+    guard i < args.count, let fd = Int32(args[i]) else {
+        fputs("error: --auth-fd needs a file descriptor number\n", stderr)
+        exit(2)
+    }
+    guard let token = readSessionToken(fd: fd) else {
+        fputs("error: --auth-fd \(fd) did not hold a 64-character hex session token\n", stderr)
+        exit(2)
+    }
+    return token
+}
+
 // MARK: - Ephemeral Self-Signed Identity & Cert Pinning (for QUIC TLS 1.3)
 
 func sha256Hex(_ data: Data) -> String {
@@ -222,6 +272,7 @@ final class HostServer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     let appFilter: String?
     let displayIndex: Int
     let pskToken: String?
+    let authToken: Data?
     let useQUIC: Bool
     let handshakeJSON: Bool
 
@@ -240,7 +291,7 @@ final class HostServer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     private var lastStat = Date()
     private let axTrusted = AXIsProcessTrusted()
 
-    init(port: UInt16, bindHost: String?, fps: Int, bitrate: Int, scale: Double, excludeApp: String?, appFilter: String?, displayIndex: Int, pskToken: String?, useQUIC: Bool, handshakeJSON: Bool) {
+    init(port: UInt16, bindHost: String?, fps: Int, bitrate: Int, scale: Double, excludeApp: String?, appFilter: String?, displayIndex: Int, pskToken: String?, authToken: Data?, useQUIC: Bool, handshakeJSON: Bool) {
         self.port = port
         self.bindHost = bindHost
         self.fps = fps
@@ -250,6 +301,7 @@ final class HostServer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         self.appFilter = appFilter
         self.displayIndex = displayIndex
         self.pskToken = pskToken
+        self.authToken = authToken
         self.useQUIC = useQUIC
         self.handshakeJSON = handshakeJSON
     }
@@ -459,22 +511,22 @@ final class HostServer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             guard let self = self else { return }
             switch state {
             case .ready:
-                print("client connected: \(conn.endpoint)")
-                fflush(stdout)
-                self.clientLock.lock()
-                self.clients[id] = conn
-                self.needsKeyframe = true
-                self.clientLock.unlock()
-
-                var payload = Data()
-                payload.appendBE(UInt32(self.capW))
-                payload.appendBE(UInt32(self.capH))
-                payload.appendFloat64(Double(self.sourceRect.origin.x))
-                payload.appendFloat64(Double(self.sourceRect.origin.y))
-                payload.appendFloat64(Double(self.sourceRect.size.width))
-                payload.appendFloat64(Double(self.sourceRect.size.height))
-                conn.send(content: makePacket(type: .hello, payload: payload), completion: .idempotent)
-                self.readClientInput(conn)
+                guard let expected = self.authToken else {
+                    self.admitClient(conn, id: id)
+                    return
+                }
+                let deadline = DispatchWorkItem { conn.cancel() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: deadline)
+                conn.receive(minimumIncompleteLength: expected.count, maximumLength: expected.count) { [weak self] data, _, _, err in
+                    deadline.cancel()
+                    guard let self = self, err == nil, let data = data, constantTimeEqual(data, expected) else {
+                        print("client rejected: missing or wrong session token")
+                        fflush(stdout)
+                        conn.cancel()
+                        return
+                    }
+                    self.admitClient(conn, id: id)
+                }
             case .failed, .cancelled:
                 self.clientLock.lock()
                 self.clients.removeValue(forKey: id)
@@ -486,6 +538,25 @@ final class HostServer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             }
         }
         conn.start(queue: DispatchQueue(label: "tb.client.\(id.hashValue)", qos: .userInteractive))
+    }
+
+    private func admitClient(_ conn: NWConnection, id: ObjectIdentifier) {
+        print("client connected: \(conn.endpoint)")
+        fflush(stdout)
+        clientLock.lock()
+        clients[id] = conn
+        needsKeyframe = true
+        clientLock.unlock()
+
+        var payload = Data()
+        payload.appendBE(UInt32(capW))
+        payload.appendBE(UInt32(capH))
+        payload.appendFloat64(Double(sourceRect.origin.x))
+        payload.appendFloat64(Double(sourceRect.origin.y))
+        payload.appendFloat64(Double(sourceRect.size.width))
+        payload.appendFloat64(Double(sourceRect.size.height))
+        conn.send(content: makePacket(type: .hello, payload: payload), completion: .idempotent)
+        readClientInput(conn)
     }
 
     private func readClientInput(_ conn: NWConnection) {
@@ -760,6 +831,8 @@ final class ViewerApp: NSObject, NSApplicationDelegate {
     var totalBytes: Int64 = 0
     var lastStat = Date()
 
+    var authToken: Data?
+
     init(host: String, port: UInt16, localIP: String?, pskToken: String?, useQUIC: Bool, maxMB: Double?, transportLabel: String) {
         self.host = host
         self.port = port
@@ -826,6 +899,9 @@ final class ViewerApp: NSObject, NSApplicationDelegate {
                     self.window.title = "rex-screen | \(self.transportLabel) | \(proto) | connected"
                     self.window.orderFrontRegardless()
                     NSApp.activate(ignoringOtherApps: true)
+                    if let token = self.authToken {
+                        c.send(content: token, completion: .idempotent)
+                    }
                     self.readNextPacket()
                 case .failed(let err):
                     self.window.title = "rex-screen | error: \(err.localizedDescription)"
@@ -1013,6 +1089,8 @@ final class KittyHEVCViewer: @unchecked Sendable {
     private var curMbps = 0.0
     private var lastChanged = 0
 
+    var authToken: Data?
+
     init(host: String, port: UInt16, localIP: String?, pskToken: String?, maxMB: Double?, transportLabel: String) {
         self.host = host
         self.port = port
@@ -1186,6 +1264,9 @@ final class KittyHEVCViewer: @unchecked Sendable {
         c.stateUpdateHandler = { state in
             switch state {
             case .ready:
+                if let token = self.authToken {
+                    c.send(content: token, completion: .idempotent)
+                }
                 self.readNextPacket()
             case .failed, .cancelled:
                 finish()
@@ -1551,7 +1632,7 @@ final class KittyHEVCViewer: @unchecked Sendable {
 
 // MARK: - Probe Mode (verifies TLS-PSK + HELLO on a candidate in <timeout)
 
-func runProbe(host: String, port: UInt16, localIP: String?, pskToken: String?, useQUIC: Bool, timeoutSec: Double) -> Never {
+func runProbe(host: String, port: UInt16, localIP: String?, pskToken: String?, authToken: Data?, useQUIC: Bool, timeoutSec: Double) -> Never {
     let params = makeNWParameters(pskToken: pskToken, useQUIC: useQUIC, pinnedCertSHA256: useQUIC ? pskToken : nil)
     if let lip = localIP {
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(lip), port: .any)
@@ -1569,6 +1650,9 @@ func runProbe(host: String, port: UInt16, localIP: String?, pskToken: String?, u
     c.stateUpdateHandler = { state in
         switch state {
         case .ready:
+            if let token = authToken {
+                c.send(content: token, completion: .idempotent)
+            }
             c.receive(minimumIncompleteLength: 5, maximumLength: 5) { hdr, _, _, err in
                 if let hdr = hdr, hdr.count == 5, err == nil, hdr[0] == MsgType.hello.rawValue {
                     let ms = Date().timeIntervalSince(t0) * 1000.0
@@ -1603,9 +1687,12 @@ struct TBScreenCLI {
 
             Usage:
               rex-screen-hevc list-windows-json
-              rex-screen-hevc host [--port 0] [--display N] [--app NAME] [--fps 60] [--bitrate 25] [--tls-psk] [--quic] [--handshake-json]
-              rex-screen-hevc probe <host:port> [--local-ip IP] [--token HEX] [--quic] [--timeout 0.7]
-              rex-screen-hevc view <host:port> [--local-ip IP] [--token HEX] [--quic] [--max-mb N] [--transport LABEL]
+              rex-screen-hevc host [--port 0] [--display N] [--app NAME] [--fps 60] [--bitrate 25] [--tls-psk] [--quic] [--handshake-json] [--auth-fd N]
+              rex-screen-hevc probe <host:port> [--local-ip IP] [--token HEX] [--auth-fd N] [--quic] [--timeout 0.7]
+              rex-screen-hevc view <host:port> [--local-ip IP] [--token HEX] [--auth-fd N] [--quic] [--max-mb N] [--transport LABEL]
+
+            --auth-fd N reads a 64-character hex session token from file descriptor N. The host then
+            requires those 32 bytes at the start of every connection, and viewers send them.
             """)
             exit(0)
         }
@@ -1642,6 +1729,7 @@ struct TBScreenCLI {
             var appFilter: String? = nil
             var displayIndex = 0
             var pskToken: String? = nil
+            var authToken: Data? = nil
             var useQUIC = false
             var handshakeJSON = false
 
@@ -1660,6 +1748,7 @@ struct TBScreenCLI {
                 case "--token": i += 1; if i < args.count { pskToken = args[i] }
                 case "--quic": useQUIC = true; if pskToken == nil { pskToken = randomHexToken() }
                 case "--handshake-json": handshakeJSON = true
+                case "--auth-fd": authToken = sessionTokenArg(args, &i)
                 default: break
                 }
                 i += 1
@@ -1675,6 +1764,7 @@ struct TBScreenCLI {
                 appFilter: appFilter,
                 displayIndex: displayIndex,
                 pskToken: pskToken,
+                authToken: authToken,
                 useQUIC: useQUIC,
                 handshakeJSON: handshakeJSON
             )
@@ -1694,6 +1784,7 @@ struct TBScreenCLI {
             let port = parts.count >= 2 ? (UInt16(parts[1]) ?? 17490) : 17490
             var localIP: String? = nil
             var token: String? = nil
+            var authToken: Data? = nil
             var useQUIC = false
             var timeoutSec = 0.7
             var i = 2
@@ -1701,13 +1792,14 @@ struct TBScreenCLI {
                 switch args[i] {
                 case "--local-ip": i += 1; if i < args.count { localIP = args[i] }
                 case "--token": i += 1; if i < args.count { token = args[i] }
+                case "--auth-fd": authToken = sessionTokenArg(args, &i)
                 case "--quic": useQUIC = true
                 case "--timeout": i += 1; if i < args.count, let v = Double(args[i]) { timeoutSec = v }
                 default: break
                 }
                 i += 1
             }
-            runProbe(host: host, port: port, localIP: localIP, pskToken: token, useQUIC: useQUIC, timeoutSec: timeoutSec)
+            runProbe(host: host, port: port, localIP: localIP, pskToken: token, authToken: authToken, useQUIC: useQUIC, timeoutSec: timeoutSec)
         } else if cmd == "view" || cmd == "view-kitty" {
             guard args.count >= 2 else {
                 fputs("usage: rex-screen-hevc \(cmd) <host[:port]>\n", stderr)
@@ -1718,6 +1810,7 @@ struct TBScreenCLI {
             let port = parts.count >= 2 ? (UInt16(parts[1]) ?? 17490) : 17490
             var localIP: String? = nil
             var token: String? = nil
+            var authToken: Data? = nil
             var useQUIC = false
             var maxMB: Double? = nil
             var transportLabel = "\(host):\(port)"
@@ -1726,6 +1819,7 @@ struct TBScreenCLI {
                 switch args[i] {
                 case "--local-ip": i += 1; if i < args.count { localIP = args[i] }
                 case "--token": i += 1; if i < args.count { token = args[i] }
+                case "--auth-fd": authToken = sessionTokenArg(args, &i)
                 case "--quic": useQUIC = true
                 case "--max-mb": i += 1; if i < args.count, let v = Double(args[i]) { maxMB = v }
                 case "--transport": i += 1; if i < args.count { transportLabel = args[i] }
@@ -1736,6 +1830,7 @@ struct TBScreenCLI {
 
             if cmd == "view-kitty" {
                 let kv = KittyHEVCViewer(host: host, port: port, localIP: localIP, pskToken: token, maxMB: maxMB, transportLabel: transportLabel)
+                kv.authToken = authToken
                 kv.run()
             }
 
@@ -1743,6 +1838,7 @@ struct TBScreenCLI {
                 let app = NSApplication.shared
                 app.setActivationPolicy(.regular)
                 let delegate = ViewerApp(host: host, port: port, localIP: localIP, pskToken: token, useQUIC: useQUIC, maxMB: maxMB, transportLabel: transportLabel)
+                delegate.authToken = authToken
                 app.delegate = delegate
                 app.run()
             }
